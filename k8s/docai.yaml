@@ -1,0 +1,157 @@
+# Optional Kubernetes manifests for DocAI (PostgreSQL + pgvector & FastAPI backend)
+# Create the required Secret before applying (or let GitHub Actions create it):
+#   kubectl create secret generic docai-secrets \
+#     --from-literal=DATABASE_URL='postgresql+psycopg://docai:<password>@postgres:5432/docai' \
+#     --from-literal=POSTGRES_PASSWORD='<password>' \
+#     --from-literal=SECRET_KEY='<32+-char-random-secret>' \
+#     --from-literal=GROQ_API_KEY='<your-groq-key>' \
+#     --from-literal=SUPABASE_URL='<optional>' \
+#     --from-literal=SUPABASE_SERVICE_ROLE_KEY='<optional>'
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: docai-config
+data:
+  ENVIRONMENT: "production"
+  FRONTEND_URL: "https://doc-ai-frontend-sable.vercel.app"
+  CORS_ORIGINS: "https://doc-ai-frontend-sable.vercel.app"
+  EMBEDDING_BACKEND: "fastembed"
+  EMBEDDING_MODEL: "BAAI/bge-small-en-v1.5"
+  GROQ_MODEL: "llama-3.3-70b-versatile"
+  STORAGE_BACKEND: "supabase"
+  SUPABASE_BUCKET: "documents"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  labels:
+    app: docai-postgres
+spec:
+  clusterIP: None
+  selector:
+    app: docai-postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app: docai-postgres
+  template:
+    metadata:
+      labels:
+        app: docai-postgres
+    spec:
+      containers:
+        - name: postgres
+          image: pgvector/pgvector:pg16
+          ports:
+            - containerPort: 5432
+          env:
+            - name: POSTGRES_USER
+              value: docai
+            - name: POSTGRES_DB
+              value: docai
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: docai-secrets
+                  key: POSTGRES_PASSWORD
+          volumeMounts:
+            - name: pgdata
+              mountPath: /var/lib/postgresql/data
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "docai", "-d", "docai"]
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "docai", "-d", "docai"]
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 100m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 1Gi
+  volumeClaimTemplates:
+    - metadata:
+        name: pgdata
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        resources:
+          requests:
+            storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: docai-api
+  labels:
+    app: docai-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: docai-api
+  template:
+    metadata:
+      labels:
+        app: docai-api
+    spec:
+      containers:
+        - name: api
+          image: ghcr.io/darshanalaarun09-sys/document-intelligence-platform:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: docai-config
+            - secretRef:
+                name: docai-secrets
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8000
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+            limits:
+              cpu: 1000m
+              memory: 1536Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: docai-api
+spec:
+  type: LoadBalancer
+  selector:
+    app: docai-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8000
